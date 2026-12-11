@@ -10,7 +10,7 @@ import {
   Wifi,
   WifiOff,
 } from "lucide-react";
-import { Button, Card, Input } from "@/components/ui";
+import { Button, Card, CopyButton, Input, Select } from "@/components/ui";
 import { cn } from "@/lib/utils";
 
 type ConnState = "connecting" | "online" | "agent-offline" | "offline";
@@ -36,9 +36,41 @@ export default function RemoteControlPanel({
   const [frame, setFrame] = useState<{ dataUrl: string; w: number; h: number } | null>(null);
   const [fps, setFps] = useState(0);
   const [lastAck, setLastAck] = useState<string>("");
+  const [fatal, setFatal] = useState<string>("");
   const [text, setText] = useState("");
   const [command, setCommand] = useState("");
   const [allowExec, setAllowExec] = useState(false);
+  const [deviceOptions, setDeviceOptions] = useState<
+    { id: string; name: string; enrollmentCode: string }[]
+  >([]);
+  const [pickedDeviceId, setPickedDeviceId] = useState<string>("");
+
+  // 会话未绑定设备时，拉取设备列表供管理员选择，并显示该设备的接入码
+  useEffect(() => {
+    if (deviceId) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const res = await fetch("/api/devices");
+        const data = await res.json();
+        if (cancelled) return;
+        const list = (data.devices ?? []) as {
+          id: string;
+          name: string;
+          enrollmentCode: string;
+        }[];
+        setDeviceOptions(list);
+        if (list.length > 0) setPickedDeviceId((cur) => cur || list[0].id);
+      } catch {
+        // 拉取失败时保持空列表，面板会给出提示
+      }
+    })();
+    return () => { cancelled = true; };
+  }, [deviceId]);
+
+  // 实际用于定位房间的设备：会话已绑定优先，否则用管理员手选
+  const effectiveDeviceId = deviceId || pickedDeviceId || null;
+  const pickedDevice = deviceOptions.find((d) => d.id === pickedDeviceId) ?? null;
 
   const wsRef = useRef<WebSocket | null>(null);
   const imgRef = useRef<HTMLImageElement | null>(null);
@@ -46,6 +78,7 @@ export default function RemoteControlPanel({
   const dragRef = useRef(false);
   const reconnectTimer = useRef<number | null>(null);
   const mountedRef = useRef(true);
+  const lastServerErrorRef = useRef<string>("");
 
   useEffect(() => {
     mountedRef.current = true;
@@ -59,8 +92,14 @@ export default function RemoteControlPanel({
   const connect = useCallback(() => {
     if (!sessionCode || disabled) return;
     const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const url = `${proto}//${window.location.host}/ws?role=admin&code=${encodeURIComponent(sessionCode)}`;
+    // 会话未绑定设备时，带上管理员在面板里选中的 deviceId 供中继定位房间
+    const deviceParam = effectiveDeviceId
+      ? `&deviceId=${encodeURIComponent(effectiveDeviceId)}`
+      : "";
+    const url = `${proto}//${window.location.host}/ws?role=admin&code=${encodeURIComponent(sessionCode)}${deviceParam}`;
     setState("connecting");
+    setFatal("");
+    lastServerErrorRef.current = "";
 
     let ws: WebSocket;
     try {
@@ -87,6 +126,7 @@ export default function RemoteControlPanel({
           } else if (msg.type === "ack") {
             setLastAck(msg.message ?? (msg.ok ? "已执行" : "执行失败"));
           } else if (msg.type === "error") {
+            lastServerErrorRef.current = String(msg.message ?? "");
             setLastAck(`错误：${msg.message}`);
           }
         } catch {
@@ -112,16 +152,22 @@ export default function RemoteControlPanel({
       if (mountedRef.current) setFrame({ dataUrl, w, h });
     };
 
-    ws.onclose = () => {
+    ws.onclose = (ev) => {
       if (!mountedRef.current || disabled) return;
       setState("offline");
+      // 1008 = 鉴权失败（接入码/协助码无效、会话未绑定设备）。这类错误重连也不会好，
+      // 直接把中继给出的中文原因显示出来，避免无限重连掩盖真正的问题。
+      if (ev.code === 1008) {
+        setFatal(lastServerErrorRef.current || "鉴权失败：请核对设备接入码与会话绑定关系");
+        return;
+      }
       reconnectTimer.current = window.setTimeout(connect, 3000);
     };
 
     ws.onerror = () => {
       // close 事件会触发重连
     };
-  }, [sessionCode, disabled]);
+  }, [sessionCode, effectiveDeviceId, disabled]);
 
   useEffect(() => {
     connect();
@@ -237,6 +283,46 @@ export default function RemoteControlPanel({
         </button>
       </div>
 
+      {/* 会话未绑定设备时：让管理员选设备，并直接给出该设备的接入码，避免填错 */}
+      {!deviceId && deviceOptions.length > 0 && (
+        <div className="space-y-2 border-b border-slate-100 bg-amber-50/60 px-5 py-3.5">
+          <p className="text-xs font-bold text-amber-900">
+            本次会话未绑定设备。请选择要控制的设备，并让客户机 Agent 填写下方接入码：
+          </p>
+          <div className="flex flex-wrap items-center gap-2">
+            <Select
+              value={pickedDeviceId}
+              onChange={(e) => setPickedDeviceId(e.target.value)}
+              className="h-9 w-auto min-w-48 text-sm"
+            >
+              {deviceOptions.map((d) => (
+                <option key={d.id} value={d.id}>
+                  {d.name}
+                </option>
+              ))}
+            </Select>
+            {pickedDevice && (
+              <>
+                <code className="rounded-lg bg-white px-2.5 py-1.5 font-mono text-sm font-black tracking-wider text-slate-900 ring-1 ring-inset ring-amber-200">
+                  {pickedDevice.enrollmentCode}
+                </code>
+                <CopyButton value={pickedDevice.enrollmentCode} label="复制接入码" />
+              </>
+            )}
+          </div>
+          <p className="text-[11px] leading-5 text-amber-800">
+            注意：Agent 要填的是这个 <b>EN- 开头的设备接入码</b>，不是地址栏里的 6 位协助码。
+          </p>
+        </div>
+      )}
+
+      {fatal && (
+        <div className="border-b border-rose-100 bg-rose-50 px-5 py-3 text-xs leading-6 text-rose-700">
+          <b>无法进入远程控制房间：</b>
+          {fatal}
+        </div>
+      )}
+
       <div className="relative aspect-video overflow-hidden bg-navy-950">
         {frame ? (
           <img
@@ -259,7 +345,8 @@ export default function RemoteControlPanel({
               </div>
               <p className="mt-4 text-sm font-bold text-slate-300">等待客户机 Agent 上线</p>
               <p className="mt-2 text-xs leading-6 text-slate-500">
-                请在客户机运行 RemoteAgent.exe，填写正确的接入码；上线后画面将实时出现在这里。
+                请在客户机运行 RemoteAgent.exe，填写上方显示的设备接入码（EN- 开头）；
+                上线后画面将实时出现在这里。
               </p>
             </div>
           </div>

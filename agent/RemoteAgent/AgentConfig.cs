@@ -59,7 +59,8 @@ internal sealed class AgentConfig
                 url = "wss://" + url;
 
             var code = Uri.EscapeDataString(EnrollmentCode);
-            return $"{url}/ws?role=agent&code={code}&version=1.0.0";
+            var v = Uri.EscapeDataString(DateTime.UtcNow.Ticks.ToString());
+            return $"{url}/ws?role=agent&code={code}&version=1.0.0&v={v}";
         }
     }
 }

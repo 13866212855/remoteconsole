@@ -35,6 +35,14 @@ internal static class Program
             }
         }
 
+        if (string.IsNullOrWhiteSpace(config.EnrollmentCode))
+        {
+            MessageBox.Show(
+                "尚未配置设备接入码。请在控制台“设备”页面复制接入码（形如 EN-310011），再用 -Code 参数启动或在配置窗口中填写。",
+                "远程协助 Agent",
+                MessageBoxButtons.OK,
+                MessageBoxIcon.Warning);
+        }
         config.Save();
         Application.Run(new TrayApp(config));
     }

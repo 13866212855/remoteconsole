@@ -19,6 +19,7 @@ internal sealed class RelayClient : IDisposable
     Task? _captureTask;
     bool _disposed;
     bool _connected;
+    bool _authFailed;
     int _frameSeq;
 
     public RelayClient(AgentConfig config, Action<string> log, Action<bool, string> onConnection)
@@ -32,13 +33,14 @@ internal sealed class RelayClient : IDisposable
 
     public async Task StartAsync()
     {
+        _authFailed = false;
         _cts = new CancellationTokenSource();
         await ConnectLoopAsync(_cts.Token);
     }
 
     async Task ConnectLoopAsync(CancellationToken token)
     {
-        while (!token.IsCancellationRequested && !_disposed)
+        while (!token.IsCancellationRequested && !_disposed && !_authFailed)
         {
             try
             {
@@ -48,6 +50,12 @@ internal sealed class RelayClient : IDisposable
             catch (Exception ex)
             {
                 _log($"连接异常：{ex.Message}");
+            }
+
+            if (_authFailed)
+            {
+                _log("接入码无效，已停止重试。请核对设备接入码后重新连接。");
+                break;
             }
 
             SetConnected(false, "断线，5 秒后重连");
@@ -66,7 +74,9 @@ internal sealed class RelayClient : IDisposable
         _ws.Options.KeepAliveInterval = TimeSpan.FromSeconds(20);
 
         _log($"正在连接 {_config.ServerUrl} ...");
-        await _ws.ConnectAsync(new Uri(_config.WebSocketUrl), token);
+                var wsUrl = _config.WebSocketUrl;
+                _log($"正在连接 {wsUrl} ...");
+                await _ws.ConnectAsync(new Uri(wsUrl), token);
 
         SetConnected(true, "已连接，等待管理员接入");
         _log("已连接到中继服务");
@@ -137,7 +147,7 @@ internal sealed class RelayClient : IDisposable
                 result = await _ws.ReceiveAsync(new ArraySegment<byte>(buffer), token);
                 if (result.MessageType == WebSocketMessageType.Close)
                 {
-                    _log("服务端关闭了连接");
+                    _log($"服务端关闭了连接：{result.CloseStatusDescription ?? result.CloseStatus.ToString()}");
                     return;
                 }
                 ms.Write(buffer, 0, result.Count);
@@ -168,7 +178,7 @@ internal sealed class RelayClient : IDisposable
 
                 case "presence":
                     int admins = root.TryGetProperty("adminCount", out var ac) ? ac.GetInt32() : 0;
-                    SetConnected(_connected, admins > 0 ? "管理员已接入，正在远程控制" : "已连接，等待管理员接入");
+                    SetConnected(_connected, admins > 0 ? "管理员已接入，正在远程控制" : "已连接（等待管理员接入）");
                     break;
 
                 case "ping":
@@ -190,12 +200,14 @@ internal sealed class RelayClient : IDisposable
                 case "key_input":
                     var inputText = root.TryGetProperty("text", out var tEl) ? tEl.GetString() ?? "" : "";
                     NativeInput.TypeText(inputText);
+                    _log($"收到文本输入：{inputText.Length} 个字符");
                     SendAck(id, true, $"已输入 {inputText.Length} 个字符");
                     break;
 
                 case "hotkey":
                     var keys = root.TryGetProperty("keys", out var kEl) ? kEl.GetString() ?? "" : "";
                     NativeInput.Hotkey(keys);
+                    _log($"收到热键：{keys}");
                     SendAck(id, true, $"已发送热键 {keys}");
                     break;
 
@@ -206,6 +218,12 @@ internal sealed class RelayClient : IDisposable
                 case "error":
                     var msg = root.TryGetProperty("message", out var mEl) ? mEl.GetString() ?? "" : "";
                     _log($"服务端提示：{msg}");
+                    // 接入码无效属于致命错误：停止重连，避免每 5 秒刷屏并误导用户
+                    if (msg.Contains("无效") || msg.Contains("未绑定") || msg.Contains("unauthorized"))
+                    {
+                        _authFailed = true;
+                        SetConnected(false, "接入码无效，请核对后重连");
+                    }
                     break;
 
                 default:
@@ -248,7 +266,8 @@ internal sealed class RelayClient : IDisposable
                 NativeInput.Wheel(delta);
                 break;
         }
-        SendAck(id, true, "已执行鼠标操作");
+            _log($"收到鼠标操作：{type} ({x},{y}) / {screenW}x{screenH}");
+            SendAck(id, true, "已执行鼠标操作");
     }
 
     void HandleExec(JsonElement root, string id)

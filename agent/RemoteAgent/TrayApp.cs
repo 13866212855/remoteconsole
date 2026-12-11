@@ -1,3 +1,4 @@
+using System;
 using System.Drawing;
 using System.Windows.Forms;
 
@@ -22,6 +23,7 @@ internal sealed class TrayApp : ApplicationContext
             Visible = true,
         };
         _tray.DoubleClick += (_, _) => ShowConfig();
+        _tray.Click += (_, _) => ShowOverlay();
 
         var menu = new ContextMenuStrip();
         menu.Items.Add("配置...", null, (_, _) => ShowConfig());
@@ -34,13 +36,9 @@ internal sealed class TrayApp : ApplicationContext
 
         if (_config.ShowOverlay) ShowOverlay();
         if (!string.IsNullOrWhiteSpace(_config.EnrollmentCode))
-        {
             _ = Reconnect();
-        }
         else
-        {
             ShowConfig();
-        }
     }
 
     void ShowOverlay()
@@ -68,11 +66,18 @@ internal sealed class TrayApp : ApplicationContext
         _client?.Dispose();
         _client = new RelayClient(_config, Log, (connected, status) =>
         {
-            _tray.Text = $"远程协助 Agent · {status}";
+            SetTrayStatus(status);
             if (_overlay is not null && !_overlay.IsDisposed)
                 _overlay.SetStatus(connected, status);
         });
         await _client.StartAsync();
+    }
+
+    void SetTrayStatus(string status)
+    {
+        // ApplicationContext 无 Invoke；NotifyIcon.Text 从后台线程赋值在 WinForms 中是安全的
+        try { _tray.Text = $"远程协助 Agent · {status}"; }
+        catch (InvalidOperationException) { /* 托盘正在释放 */ }
     }
 
     void Log(string message)

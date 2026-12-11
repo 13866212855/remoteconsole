@@ -7,7 +7,7 @@ internal sealed class ConfigForm : Form
 {
     readonly AgentConfig _config;
     readonly TextBox _server = new() { Dock = DockStyle.Fill, Text = "https://172.29.184.249:7909" };
-    readonly TextBox _code = new() { Dock = DockStyle.Fill, PlaceholderText = "例如 EN-310011" };
+    readonly TextBox _code = new() { Dock = DockStyle.Fill, PlaceholderText = "例如 EN-310011（区分大小写）" };
     readonly CheckBox _allowExec = new() { Text = "允许命令执行（更安全：默认关闭）", AutoSize = true };
     readonly CheckBox _overlay = new() { Text = "显示“正在被远程控制”悬浮提示", AutoSize = true, Checked = true };
     readonly NumericUpDown _fps = new() { Minimum = 1, Maximum = 30, Value = 8, Dock = DockStyle.Fill };
@@ -78,11 +78,26 @@ internal sealed class ConfigForm : Form
     {
         if (DialogResult == DialogResult.OK)
         {
-            if (string.IsNullOrWhiteSpace(_code.Text))
+            var code = _code.Text.Trim();
+            if (string.IsNullOrWhiteSpace(code))
             {
                 MessageBox.Show("请填写设备接入码（在控制台“设备”页面查看）。", "提示", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 e.Cancel = true;
                 return;
+            }
+            // 常见误填：把 6 位协助码/会话码当成设备接入码。设备接入码形如 EN-310011。
+            if (!code.StartsWith("EN-", StringComparison.OrdinalIgnoreCase))
+            {
+                var confirm = MessageBox.Show(
+                    $"接入码“{code}”不是以 EN- 开头。\n\n设备接入码形如 EN-310011，请在控制台“设备”页面复制；\n6 位数字（如协助码 819799）不能用于 Agent 连接。\n\n仍要保存吗？",
+                    "请确认接入码",
+                    MessageBoxButtons.YesNo,
+                    MessageBoxIcon.Warning);
+                if (confirm == DialogResult.No)
+                {
+                    e.Cancel = true;
+                    return;
+                }
             }
             _config.ServerUrl = _server.Text.Trim();
             _config.EnrollmentCode = _code.Text.Trim();

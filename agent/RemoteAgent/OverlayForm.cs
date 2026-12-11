@@ -1,3 +1,4 @@
+using System;
 using System.Drawing;
 using System.Windows.Forms;
 
@@ -8,7 +9,7 @@ internal sealed class OverlayForm : Form
 {
     readonly Label _status = new()
     {
-        Text = "远程协助 Agent · 未连接",
+        Text = "○ 远程协助 · 正在启动",
         ForeColor = Color.White,
         BackColor = Color.Transparent,
         Dock = DockStyle.Top,
@@ -17,7 +18,7 @@ internal sealed class OverlayForm : Form
     };
     readonly Label _hint = new()
     {
-        Text = "同意协助后，管理员可查看屏幕并操作本机",
+        Text = "日志可查看连接、鉴权与指令执行情况",
         ForeColor = Color.FromArgb(200, 230, 255),
         BackColor = Color.Transparent,
         Dock = DockStyle.Top,
@@ -39,7 +40,7 @@ internal sealed class OverlayForm : Form
 
     public OverlayForm()
     {
-        Text = "远程协助状态";
+        Text = "远程协助 Agent 状态与日志";
         FormBorderStyle = FormBorderStyle.None;
         BackColor = Color.FromArgb(16, 24, 38);
         Opacity = 0.88;
@@ -47,8 +48,8 @@ internal sealed class OverlayForm : Form
         ShowInTaskbar = false;
         StartPosition = FormStartPosition.Manual;
         var screen = Screen.PrimaryScreen?.WorkingArea ?? new Rectangle(0, 0, 1920, 1080);
-        Location = new Point(screen.Right - 264, screen.Top + 16);
-        Size = new Size(248, 150);
+        Location = new Point(screen.Right - 344, screen.Top + 16);
+        Size = new Size(328, 212);
 
         _hide.FlatAppearance.BorderSize = 0;
         _hide.ForeColor = Color.White;
@@ -72,20 +73,38 @@ internal sealed class OverlayForm : Form
         Controls.Add(header);
     }
 
+    // WebSocket 回调来自后台线程；用 Post 而不是 Send，避免在网络线程上阻塞等待 UI。
+    void Post(Action action)
+    {
+        if (IsDisposed || !IsHandleCreated) return;
+        try
+        {
+            BeginInvoke(action);
+        }
+        catch (InvalidOperationException)
+        {
+            // 窗口正在关闭，忽略即可
+        }
+    }
+
     public void SetStatus(bool connected, string status)
     {
-        if (IsDisposed) return;
-        if (InvokeRequired) { BeginInvoke(new Action(() => SetStatus(connected, status))); return; }
-        _status.Text = connected ? $"● 正在被远程控制 · {status}" : $"○ 远程协助 · {status}";
-        _status.ForeColor = connected ? Color.FromArgb(110, 231, 183) : Color.White;
-        BackColor = connected ? Color.FromArgb(120, 40, 40) : Color.FromArgb(16, 24, 38);
+        Post(() =>
+        {
+            if (IsDisposed) return;
+            _status.Text = connected ? $"● 正在被远程控制 · {status}" : $"○ 远程协助 · {status}";
+            _status.ForeColor = connected ? Color.FromArgb(110, 231, 183) : Color.White;
+            BackColor = connected ? Color.FromArgb(120, 40, 40) : Color.FromArgb(16, 24, 38);
+        });
     }
 
     public void AppendLog(string message)
     {
-        if (IsDisposed) return;
-        if (InvokeRequired) { BeginInvoke(new Action(() => AppendLog(message))); return; }
-        _log.AppendText($"[{DateTime.Now:HH:mm:ss}] {message}\r\n");
-        if (_log.TextLength > 8000) _log.Clear();
+        Post(() =>
+        {
+            if (IsDisposed) return;
+            _log.AppendText($"[{DateTime.Now:HH:mm:ss}] {message}\r\n");
+            if (_log.TextLength > 8000) _log.Clear();
+        });
     }
 }

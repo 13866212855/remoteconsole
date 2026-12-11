@@ -84,33 +84,92 @@ function cleanupRoom(deviceId, room) {
   }
 }
 
-async function resolveDevice(role, code) {
-  if (!code) return null;
+/**
+ * 解析房间。返回 { deviceId, deviceName } 或 { error }（error 为给对端看的中文提示）。
+ *
+ * - agent：凭【设备接入码】(EN-xxxxxx) 找到设备。
+ * - admin：凭【协助码/会话码】(6 位数字) 找到会话，再由会话定位设备。
+ *   会话未绑定设备时：
+ *     1) 若连接带了 deviceId 参数（管理端在面板里手选），用它并把绑定写回会话；
+ *     2) 否则若当前恰好只有一个 Agent 在线，自动绑定到它（单人协助的常见场景）。
+ */
+async function resolveDevice(role, code, requestedDeviceId) {
+  if (!code) return { error: "缺少 code 参数" };
+
   if (role === "agent") {
     const { rows } = await pool.query(
-      'SELECT id, name, status FROM devices WHERE enrollment_code = $1 LIMIT 1',
+      "SELECT id, name FROM devices WHERE enrollment_code = $1 LIMIT 1",
       [code],
     );
-    if (rows[0]) {
-      await pool.query(
-        "UPDATE devices SET status = 'online', last_seen_at = now() WHERE id = $1",
-        [rows[0].id],
-      );
-      return { deviceId: rows[0].id, deviceName: rows[0].name };
+    if (!rows[0]) {
+      return {
+        error:
+          `设备接入码 ${code} 无效：系统中不存在该设备。` +
+          "请到控制台「设备」页面点「复制接入码」，填入形如 EN-310011 的接入码（不是 6 位协助码）。",
+      };
     }
-    return null;
+    await pool.query(
+      "UPDATE devices SET status = 'online', last_seen_at = now() WHERE id = $1",
+      [rows[0].id],
+    );
+    return { deviceId: rows[0].id, deviceName: rows[0].name };
   }
+
   if (role === "admin") {
     const { rows } = await pool.query(
-      'SELECT id, code, device_id, status FROM support_sessions WHERE code = $1 LIMIT 1',
+      "SELECT id, code, device_id FROM support_sessions WHERE code = $1 LIMIT 1",
       [code],
     );
-    if (rows[0] && rows[0].device_id) {
-      return { deviceId: rows[0].device_id, deviceName: rows[0].code };
+    if (!rows[0]) {
+      return { error: `协助码 ${code} 不存在或已失效` };
     }
-    return null;
+    const session = rows[0];
+
+    if (session.device_id) {
+      return { deviceId: session.device_id, deviceName: session.code };
+    }
+
+    // 会话未绑定设备：优先用管理端显式指定的设备
+    if (requestedDeviceId) {
+      const dev = await pool.query(
+        "SELECT id, name FROM devices WHERE id = $1 LIMIT 1",
+        [requestedDeviceId],
+      );
+      if (dev.rows[0]) {
+        await pool.query(
+          "UPDATE support_sessions SET device_id = $1 WHERE id = $2 AND device_id IS NULL",
+          [dev.rows[0].id, session.id],
+        );
+        return { deviceId: dev.rows[0].id, deviceName: session.code };
+      }
+    }
+
+    // 兜底：当前恰好只有一个 Agent 在线时自动绑定
+    const online = [];
+    for (const [deviceId, room] of rooms) {
+      if (room.agent.size > 0) online.push(deviceId);
+    }
+    if (online.length === 1) {
+      await pool.query(
+        "UPDATE support_sessions SET device_id = $1 WHERE id = $2 AND device_id IS NULL",
+        [online[0], session.id],
+      );
+      return { deviceId: online[0], deviceName: session.code };
+    }
+
+    if (online.length > 1) {
+      return {
+        error: `会话未绑定设备，且当前有 ${online.length} 台 Agent 在线，请在「远程控制」面板中选择要控制的设备。`,
+      };
+    }
+    return {
+      error:
+        "会话未绑定设备，且当前没有 Agent 在线。" +
+        "请先在客户机运行 RemoteAgent.exe 并填入正确的设备接入码（形如 EN-310011）。",
+    };
   }
-  return null;
+
+  return { error: "role 参数无效" };
 }
 
 const server = http.createServer((_req, res) => {
@@ -137,6 +196,7 @@ server.on("upgrade", (request, socket, head) => {
       role: url.searchParams.get("role"),
       code: url.searchParams.get("code"),
       version: url.searchParams.get("version"),
+      deviceId: url.searchParams.get("deviceId"),
     });
   });
 });
@@ -151,7 +211,7 @@ wss.on("connection", async (ws, ctx) => {
 
   let identity;
   try {
-    identity = await resolveDevice(role, ctx.code);
+    identity = await resolveDevice(role, ctx.code, ctx.deviceId);
   } catch (err) {
     console.error("[relay] 鉴权查询失败:", err.message);
     safeSend(ws, { type: "error", message: "鉴权服务暂时不可用" });
@@ -159,8 +219,10 @@ wss.on("connection", async (ws, ctx) => {
     return;
   }
 
-  if (!identity) {
-    safeSend(ws, { type: "error", message: "接入码或协助码无效 / 会话未绑定设备" });
+  if (!identity || identity.error || !identity.deviceId) {
+    const message = identity?.error || "接入码或协助码无效 / 会话未绑定设备";
+    console.log(`[relay] ${role} 鉴权失败（code=${ctx.code}）：${message}`);
+    safeSend(ws, { type: "error", message });
     ws.close(1008, "unauthorized");
     return;
   }
