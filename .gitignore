@@ -9,8 +9,16 @@ node_modules/
 out/
 build/
 dist/
+**/bin/
+**/obj/
 *.tsbuildinfo
 next-env.d.ts
+
+# ===== Agent 编译产物（体积大，由 build-agent.bat 生成，不入库）=====
+agent/dist/
+public/downloads/RemoteAgent.exe
+public/downloads/*.exe
+*.pdb
 
 # ===== 日志 =====
 *.log

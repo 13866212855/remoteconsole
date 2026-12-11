@@ -43,12 +43,19 @@ echo "[entrypoint] 启动 Next.js (port 3000)..."
 npm run start &
 NEXT_PID=$!
 
+echo "[entrypoint] 启动 WebSocket 中继 (port 3100)..."
+node relay/server.js &
+RELAY_PID=$!
+
 echo "[entrypoint] 启动 nginx (HTTPS 443 / HTTP 80 跳转)..."
 nginx -g 'daemon off;' &
 NGINX_PID=$!
 
-# 任一进程退出则关闭另一个（dash 不支持 wait -n，用轮询检测）
-trap 'kill $NEXT_PID $NGINX_PID 2>/dev/null || true' EXIT INT TERM
-while kill -0 $NEXT_PID 2>/dev/null && kill -0 $NGINX_PID 2>/dev/null; do
+# 任一进程退出则关闭其余进程（dash 不支持 wait -n，用轮询检测）
+trap 'kill $NEXT_PID $RELAY_PID $NGINX_PID 2>/dev/null || true' EXIT INT TERM
+while kill -0 $NEXT_PID 2>/dev/null && kill -0 $RELAY_PID 2>/dev/null && kill -0 $NGINX_PID 2>/dev/null; do
     sleep 2
 done
+
+echo "[entrypoint] 有进程退出，正在关闭其他进程..."
+kill $NEXT_PID $RELAY_PID $NGINX_PID 2>/dev/null || true

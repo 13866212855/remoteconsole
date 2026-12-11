@@ -104,7 +104,7 @@ npm run typecheck   # 类型检查
 | 通道 | 能力 | 前提 |
 | --- | --- | --- |
 | WebRTC 屏幕共享（访客页 `/join/[code]`） | 管理员**实时观看**客户机屏幕 + 聊天 + 审计（只读） | 客户机用 **HTTPS** 访问，浏览器才开放 `getDisplayMedia` |
-| Agent 远程控制（会话页"远程控制"面板） | 鼠标点击、键盘输入、组合热键、截图回传、命令执行 | 客户机部署 `remote-agent.ps1` 并在线 |
+| 原生 Agent 远程控制（会话页"远程控制"面板） | **真正操作**客户机：实时画面（WebSocket）、鼠标点击/拖动/滚轮、键盘输入、组合热键、命令执行 | 客户机运行 `RemoteAgent.exe`（Windows x64）并在线 |
 
 ### 为什么必须 HTTPS
 
@@ -119,20 +119,49 @@ npm run typecheck   # 类型检查
 - 强烈建议来访者共享**指定窗口或浏览器标签页**，而不是包含来访者页面的整个屏幕。
 - 管理员端画面提供"全屏"按钮便于查看细节。
 
-### 在客户机部署远程控制 Agent（Windows）
+### 在客户机部署原生远程控制 Agent（Windows）
+
+网页受浏览器沙箱限制，无法控制系统级鼠标键盘。**原生 Agent 是突破这一限制的关键**：它是 Windows 程序，通过 `SendInput` 注入键鼠事件、通过 GDI 抓取屏幕，经 WebSocket 实时通道与管理端通信。
 
 1. 在控制台"设备"页面为客户机建档，记下它的**接入码**（如 `EN-310011`）。
-2. 把 `public/agent/remote-agent.ps1` 复制到客户机。
-3. 用管理员 PowerShell 运行（把地址与接入码改成实际值）：
+2. 下载 Agent：会话页右上角"下载 Agent"按钮，或访问 `https://172.29.184.249:7909/downloads/RemoteAgent.exe`（自包含单文件，约 50MB，客户机**无需安装 .NET**）。
+3. 把 `RemoteAgent.exe` 复制到客户机并双击运行，首次弹出配置窗口：
+   - 服务端地址：`https://172.29.184.249:7909`
+   - 设备接入码：步骤 1 的接入码
+   - 画面帧率/画质：默认 8fps / 70
+   - 命令执行：默认关闭，勾选后才允许管理员执行 cmd 命令
+4. 保存后程序驻留托盘，屏幕右上角显示"正在被远程控制"提示条。
+5. 回到控制台会话详情页，等待"远程控制"面板显示"Agent 在线"，即可点击画面操作客户机。
+
+静默启动（管理员 PowerShell / CMD）：
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\remote-agent.ps1 `
-  -ServerUrl "https://172.29.184.249:7909" -EnrollmentCode "EN-310011" -AllowExec
+.\RemoteAgent.exe -ServerUrl "https://172.29.184.249:7909" -Code "EN-310011" -AllowExec -Fps 8
 ```
 
-- 不带 `-AllowExec` 则禁用"命令执行"，只允许鼠标/键盘/截图，更安全。
-- `-ScreenshotSeconds 3` 控制截图回传频率（默认 3 秒）。
+- `-AllowExec` 启用命令执行；默认只开放屏幕观看与鼠标键盘。
+- `-Fps 1-30` 控制帧率；`-NoOverlay` 关闭被控提示（不建议）。
 - Agent 会跳过自签证书校验以适配内网环境。
+
+**重新编译 Agent**（需 .NET 9 SDK + WindowsDesktop 工作负载）：
+
+```bat
+agent\build-agent.bat
+```
+
+产物在 `agent\dist\`，主项目构建时会自动把 `RemoteAgent.exe` 复制到 `public\downloads\` 供网页下载。
+
+### 技术架构
+
+- `relay/server.js`：独立 Node WebSocket 服务（容器内端口 3100），nginx 用 `/ws` 路径对外暴露（wss）。Agent 凭接入码、管理端凭会话码鉴权后进入以 `deviceId` 命名的房间，双向转发；指令有白名单，画面只走内存不落库。
+- `agent/RemoteAgent/`：C# .NET 9 WinForms 托盘程序，含 WebSocket 客户端、GDI 截屏 JPEG 编码、`SendInput` 键鼠注入、被控提示悬浮窗。
+- `src/components/RemoteControlPanel.tsx`：管理端实时面板，二进制帧渲染、鼠标/键盘/热键/命令下发、自动重连。
+
+### 能力边界与合规
+
+- **受控端知情**：Agent 运行时托盘与悬浮条持续提示，请仅在你管理、且使用者**知情同意**的电脑上运行。
+- **UAC/锁屏限制**：普通权限下可控制用户登录后的桌面；UAC 确认框、登录界面等系统安全桌面需要以更高权限/服务方式运行，当前版本不支持。
+- **自签证书**：内网原型跳过证书校验；生产环境应导入证书并增加设备密钥鉴权。
 
 4. 回到控制台会话详情页的"远程控制"面板，即可看到客户机屏幕并操作。
 

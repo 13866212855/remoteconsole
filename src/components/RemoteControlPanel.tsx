@@ -1,94 +1,200 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
-import { Keyboard, MousePointer2, RefreshCw, Send, Terminal } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  Keyboard,
+  MousePointer2,
+  Send,
+  Terminal,
+  Unplug,
+  Wifi,
+  WifiOff,
+} from "lucide-react";
 import { Button, Card, Input } from "@/components/ui";
 import { cn } from "@/lib/utils";
 
-type ScreenData = {
-  imageBase64: string;
-  screenWidth: number;
-  screenHeight: number;
-  updatedAt: string;
-};
+type ConnState = "connecting" | "online" | "agent-offline" | "offline";
 
 /**
- * 远程控制面板：轮询 Agent 上传的屏幕截图，点击画面发送鼠标事件，
- * 通过键盘输入框 / 热键 / 命令框下发任务到客户机 Agent。
- * 仅在客户机部署 remote-agent.ps1 且在线时可用。
+ * 远程控制面板（WebSocket 实时版）
+ * - 管理端凭 sessionCode 鉴权进入房间；
+ * - 客户机原生 Agent 凭接入码进入同一房间并持续推送 JPEG 帧；
+ * - 点击画面发鼠标事件、输入框发文本、热键、命令，全部经 WS 实时下发。
  */
 export default function RemoteControlPanel({
+  sessionCode,
   deviceId,
   deviceName,
   disabled,
 }: {
+  sessionCode: string;
   deviceId: string | null;
   deviceName?: string | null;
   disabled?: boolean;
 }) {
-  const [screen, setScreen] = useState<ScreenData | null>(null);
-  const [status, setStatus] = useState<string>("等待 Agent 上线");
-  const [busy, setBusy] = useState(false);
+  const [state, setState] = useState<ConnState>("connecting");
+  const [frame, setFrame] = useState<{ dataUrl: string; w: number; h: number } | null>(null);
+  const [fps, setFps] = useState(0);
+  const [lastAck, setLastAck] = useState<string>("");
   const [text, setText] = useState("");
   const [command, setCommand] = useState("");
-  const imgRef = useRef<HTMLImageElement | null>(null);
+  const [allowExec, setAllowExec] = useState(false);
 
-  const fetchScreen = async () => {
-    if (!deviceId) return;
-    try {
-      const res = await fetch(`/api/devices/${deviceId}/screen`, { cache: "no-store" });
-      if (!res.ok) return;
-      const data = (await res.json()) as { screen: ScreenData | null };
-      setScreen(data.screen);
-      if (data.screen) {
-        const age = Math.round((Date.now() - new Date(data.screen.updatedAt).getTime()) / 1000);
-        setStatus(age <= 8 ? `在线 · ${age} 秒前更新` : `可能离线 · ${age} 秒前更新`);
-      } else {
-        setStatus("等待 Agent 上传首帧");
-      }
-    } catch {
-      setStatus("读取截图失败");
-    }
-  };
+  const wsRef = useRef<WebSocket | null>(null);
+  const imgRef = useRef<HTMLImageElement | null>(null);
+  const frameCountRef = useRef(0);
+  const dragRef = useRef(false);
+  const reconnectTimer = useRef<number | null>(null);
+  const mountedRef = useRef(true);
 
   useEffect(() => {
-    void fetchScreen();
-    const timer = window.setInterval(() => void fetchScreen(), 1500);
-    return () => window.clearInterval(timer);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [deviceId]);
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (reconnectTimer.current) window.clearTimeout(reconnectTimer.current);
+      wsRef.current?.close();
+    };
+  }, []);
 
-  const sendJob = async (type: string, payload: Record<string, unknown>, successMsg: string) => {
-    if (!deviceId || disabled) return;
-    setBusy(true);
+  const connect = useCallback(() => {
+    if (!sessionCode || disabled) return;
+    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+    const url = `${proto}//${window.location.host}/ws?role=admin&code=${encodeURIComponent(sessionCode)}`;
+    setState("connecting");
+
+    let ws: WebSocket;
     try {
-      const res = await fetch(`/api/devices/${deviceId}/jobs`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ type, title: successMsg, payload, requestedBy: "运维管理员" }),
-      });
-      if (!res.ok) throw new Error("下发失败");
-      setStatus(successMsg + "（已下发）");
+      ws = new WebSocket(url);
     } catch {
-      setStatus("任务下发失败，请检查设备是否在线");
-    } finally {
-      setBusy(false);
+      setState("offline");
+      return;
     }
+    ws.binaryType = "arraybuffer";
+    wsRef.current = ws;
+
+    ws.onopen = () => {
+      // 连接成功只是鉴权通过，Agent 是否在线看 presence 消息
+    };
+
+    ws.onmessage = (event) => {
+      if (typeof event.data === "string") {
+        try {
+          const msg = JSON.parse(event.data);
+          if (msg.type === "welcome") {
+            setState("agent-offline");
+          } else if (msg.type === "presence") {
+            setState(msg.agentOnline > 0 || msg.agentOnline === true ? "online" : "agent-offline");
+          } else if (msg.type === "ack") {
+            setLastAck(msg.message ?? (msg.ok ? "已执行" : "执行失败"));
+          } else if (msg.type === "error") {
+            setLastAck(`错误：${msg.message}`);
+          }
+        } catch {
+          // 忽略非法文本消息
+        }
+        return;
+      }
+
+      // 二进制帧：前 4 字节宽度，接着 4 字节高度，其余为 JPEG
+      const buf = event.data as ArrayBuffer;
+      if (buf.byteLength < 8) return;
+      const view = new DataView(buf);
+      const w = view.getInt32(0, true);
+      const h = view.getInt32(4, true);
+      const bytes = new Uint8Array(buf, 8);
+      let binary = "";
+      const chunk = 0x8000;
+      for (let i = 0; i < bytes.length; i += chunk) {
+        binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+      }
+      const dataUrl = `data:image/jpeg;base64,${btoa(binary)}`;
+      frameCountRef.current += 1;
+      if (mountedRef.current) setFrame({ dataUrl, w, h });
+    };
+
+    ws.onclose = () => {
+      if (!mountedRef.current || disabled) return;
+      setState("offline");
+      reconnectTimer.current = window.setTimeout(connect, 3000);
+    };
+
+    ws.onerror = () => {
+      // close 事件会触发重连
+    };
+  }, [sessionCode, disabled]);
+
+  useEffect(() => {
+    connect();
+    return () => {
+      if (reconnectTimer.current) window.clearTimeout(reconnectTimer.current);
+      wsRef.current?.close();
+    };
+  }, [connect]);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      setFps(frameCountRef.current);
+      frameCountRef.current = 0;
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  const send = useCallback((msg: Record<string, unknown>) => {
+    const ws = wsRef.current;
+    if (!ws || ws.readyState !== WebSocket.OPEN || state !== "online") {
+      setLastAck("客户机 Agent 不在线，指令未发送");
+      return;
+    }
+    ws.send(JSON.stringify(msg));
+  }, [state]);
+
+  /** 把画面坐标换算成客户机屏幕坐标 */
+  const toScreen = (clientX: number, clientY: number) => {
+    const img = imgRef.current;
+    if (!img || !frame) return { x: 0, y: 0 };
+    const rect = img.getBoundingClientRect();
+    const x = Math.round(((clientX - rect.left) / rect.width) * frame.w);
+    const y = Math.round(((clientY - rect.top) / rect.height) * frame.h);
+    return { x: Math.max(0, x), y: Math.max(0, y) };
   };
 
-  const handleImageClick = (event: React.MouseEvent<HTMLImageElement>) => {
-    if (!screen || !imgRef.current || disabled || busy) return;
-    const rect = imgRef.current.getBoundingClientRect();
-    const x = Math.round(((event.clientX - rect.left) / rect.width) * screen.screenWidth);
-    const y = Math.round(((event.clientY - rect.top) / rect.height) * screen.screenHeight);
-    void sendJob(
-      "mouse_click",
-      { x, y, screenWidth: screen.screenWidth, screenHeight: screen.screenHeight, button: "left" },
-      `鼠标点击 (${x},${y})`,
-    );
+  const onPointerDown = (e: React.PointerEvent<HTMLImageElement>) => {
+    if (disabled || state !== "online" || e.button !== 0) return;
+    const { x, y } = toScreen(e.clientX, e.clientY);
+    dragRef.current = true;
+    send({ type: "mouse_down", button: "left", x, y, screenWidth: frame?.w, screenHeight: frame?.h });
   };
 
-  if (!deviceId) {
+  const onPointerMove = (e: React.PointerEvent<HTMLImageElement>) => {
+    if (!dragRef.current || disabled || state !== "online") return;
+    const { x, y } = toScreen(e.clientX, e.clientY);
+    send({ type: "mouse_move", x, y, screenWidth: frame?.w, screenHeight: frame?.h });
+  };
+
+  const onPointerUp = (e: React.PointerEvent<HTMLImageElement>) => {
+    if (!dragRef.current || disabled || state !== "online") return;
+    dragRef.current = false;
+    const { x, y } = toScreen(e.clientX, e.clientY);
+    send({ type: "mouse_up", button: "left", x, y, screenWidth: frame?.w, screenHeight: frame?.h });
+  };
+
+  const onClick = (e: React.MouseEvent<HTMLImageElement>) => {
+    if (disabled || state !== "online") return;
+    const { x, y } = toScreen(e.clientX, e.clientY);
+    send({ type: "mouse_click", button: "left", x, y, screenWidth: frame?.w, screenHeight: frame?.h });
+  };
+
+  const onWheel = (e: React.WheelEvent<HTMLImageElement>) => {
+    if (disabled || state !== "online") return;
+    send({ type: "wheel", delta: e.deltaY > 0 ? -120 : 120 });
+  };
+
+  const stateLabel =
+    state === "online" ? `Agent 在线 · ${fps} fps`
+      : state === "agent-offline" ? "已连接，等待客户机 Agent"
+        : state === "connecting" ? "正在连接..." : "连接断开，重试中";
+
+  if (!deviceId && !sessionCode) {
     return (
       <Card className="p-5">
         <h3 className="flex items-center gap-2 font-black text-slate-950">
@@ -104,57 +210,72 @@ export default function RemoteControlPanel({
 
   return (
     <Card className="overflow-hidden">
-      <div className="flex items-center gap-2 border-b border-slate-100 px-5 py-4">
+      <div className="flex flex-wrap items-center gap-2 border-b border-slate-100 px-5 py-4">
         <MousePointer2 className="h-5 w-5 text-brand-600" />
         <h3 className="font-black text-slate-950">远程控制</h3>
-        <span className="ml-1 text-xs font-semibold text-slate-400">{deviceName ?? deviceId}</span>
+        <span className="ml-1 text-xs font-semibold text-slate-400">{deviceName ?? deviceId ?? sessionCode}</span>
         <span
           className={cn(
             "ml-auto inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-xs font-bold",
-            status.startsWith("在线")
+            state === "online"
               ? "bg-emerald-50 text-emerald-700"
-              : "bg-slate-100 text-slate-600",
+              : state === "connecting"
+                ? "bg-amber-50 text-amber-700"
+                : "bg-slate-100 text-slate-600",
           )}
         >
-          <span className={cn("h-2 w-2 rounded-full", status.startsWith("在线") ? "bg-emerald-500" : "bg-slate-400")} />
-          {status}
+          {state === "online" ? <Wifi className="h-3.5 w-3.5" /> : <WifiOff className="h-3.5 w-3.5" />}
+          {stateLabel}
         </span>
         <button
           type="button"
-          onClick={() => void fetchScreen()}
-          className="ml-1 rounded-lg p-1.5 text-slate-500 transition hover:bg-slate-100"
-          title="刷新截图"
+          onClick={() => { wsRef.current?.close(); connect(); }}
+          className="rounded-lg p-1.5 text-slate-500 transition hover:bg-slate-100"
+          title="重新连接"
         >
-          <RefreshCw className="h-4 w-4" />
+          <Unplug className="h-4 w-4" />
         </button>
       </div>
 
       <div className="relative aspect-video overflow-hidden bg-navy-950">
-        {screen ? (
+        {frame ? (
           <img
             ref={imgRef}
-            src={`data:image/jpeg;base64,${screen.imageBase64}`}
+            src={frame.dataUrl}
             alt="客户机屏幕"
-            onClick={handleImageClick}
-            className={cn("h-full w-full object-contain", !disabled && "cursor-crosshair")}
+            onPointerDown={onPointerDown}
+            onPointerMove={onPointerMove}
+            onPointerUp={onPointerUp}
+            onClick={onClick}
+            onWheel={onWheel}
+            draggable={false}
+            className={cn("h-full w-full object-contain", state === "online" && "cursor-crosshair")}
           />
         ) : (
           <div className="grid h-full place-items-center p-6 text-center">
             <div>
-              <MonitorEmpty />
-              <p className="mt-4 text-sm font-bold text-slate-300">等待客户机 Agent 上传屏幕</p>
+              <div className="mx-auto grid h-16 w-16 place-items-center rounded-2xl border border-white/10 bg-white/5">
+                <MousePointer2 className="h-8 w-8 text-slate-400" />
+              </div>
+              <p className="mt-4 text-sm font-bold text-slate-300">等待客户机 Agent 上线</p>
               <p className="mt-2 text-xs leading-6 text-slate-500">
-                请在客户机以 HTTPS 地址运行 remote-agent.ps1，并填写正确的接入码。
+                请在客户机运行 RemoteAgent.exe，填写正确的接入码；上线后画面将实时出现在这里。
               </p>
             </div>
           </div>
         )}
-        {screen && (
-          <div className="pointer-events-none absolute left-3 top-3 rounded-lg bg-black/60 px-2.5 py-1 text-xs font-bold text-white backdrop-blur">
-            {screen.screenWidth} × {screen.screenHeight} · 点击画面发送鼠标事件
+        {frame && (
+          <div className="pointer-events-none absolute left-3 top-3 rounded-lg bg-black/60 px-2.5 py-1 text-xs font-bold text-white">
+            {frame.w} × {frame.h} · 点击/拖动画面操作客户机
           </div>
         )}
       </div>
+
+      {lastAck && (
+        <div className="border-b border-slate-100 bg-slate-50 px-5 py-2 text-xs text-slate-500">
+          最近操作：{lastAck}
+        </div>
+      )}
 
       <div className="space-y-4 p-5">
         <div className="flex gap-2">
@@ -165,22 +286,19 @@ export default function RemoteControlPanel({
               onChange={(e) => setText(e.target.value)}
               onKeyDown={(e) => {
                 if (e.key === "Enter" && text.trim()) {
-                  void sendJob("key_input", { text }, `输入文本`);
+                  send({ type: "key_input", text });
                   setText("");
                 }
               }}
               placeholder="输入文本，回车发送到客户机"
               className="pl-9"
-              disabled={disabled || busy}
+              disabled={disabled || state !== "online"}
             />
           </div>
           <Button
             size="sm"
-            disabled={disabled || busy || !text.trim()}
-            onClick={() => {
-              void sendJob("key_input", { text }, `输入文本`);
-              setText("");
-            }}
+            disabled={disabled || state !== "online" || !text.trim()}
+            onClick={() => { send({ type: "key_input", text }); setText(""); }}
           >
             <Send className="h-4 w-4" />
           </Button>
@@ -201,8 +319,8 @@ export default function RemoteControlPanel({
                 key={h.keys}
                 size="sm"
                 variant="secondary"
-                disabled={disabled || busy}
-                onClick={() => void sendJob("hotkey", { keys: h.keys }, `热键 ${h.label}`)}
+                disabled={disabled || state !== "online"}
+                onClick={() => send({ type: "hotkey", keys: h.keys })}
               >
                 {h.label}
               </Button>
@@ -211,37 +329,45 @@ export default function RemoteControlPanel({
         </div>
 
         <div>
-          <p className="mb-2 text-xs font-bold text-slate-500">命令执行（需 Agent 启用 -AllowExec）</p>
+          <p className="mb-2 text-xs font-bold text-slate-500">
+            命令执行（需客户机 Agent 启用 -AllowExec）
+          </p>
           <div className="flex gap-2">
             <div className="relative flex-1">
               <Terminal className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
               <Input
                 value={command}
                 onChange={(e) => setCommand(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && command.trim() && allowExec) {
+                    send({ type: "exec_command", command });
+                  }
+                }}
                 placeholder="例如：ipconfig"
                 className="pl-9 font-mono text-xs"
-                disabled={disabled || busy}
+                disabled={disabled || state !== "online" || !allowExec}
               />
             </div>
             <Button
               size="sm"
               variant="secondary"
-              disabled={disabled || busy || !command.trim()}
-              onClick={() => void sendJob("exec_command", { command }, `命令：${command}`)}
+              disabled={disabled || state !== "online" || !command.trim() || !allowExec}
+              onClick={() => send({ type: "exec_command", command })}
             >
               执行
             </Button>
           </div>
+          <label className="mt-2 flex items-center gap-2 text-xs text-slate-500">
+            <input
+              type="checkbox"
+              checked={allowExec}
+              onChange={(e) => setAllowExec(e.target.checked)}
+              className="h-4 w-4 rounded border-slate-300"
+            />
+            我确认需要执行命令（操作风险自负）
+          </label>
         </div>
       </div>
     </Card>
-  );
-}
-
-function MonitorEmpty() {
-  return (
-    <div className="mx-auto grid h-16 w-16 place-items-center rounded-2xl border border-white/10 bg-white/5">
-      <MousePointer2 className="h-8 w-8 text-slate-400" />
-    </div>
   );
 }

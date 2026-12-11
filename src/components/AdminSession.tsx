@@ -5,6 +5,7 @@ import {
   ArrowUpRight,
   CheckCircle2,
   Cpu,
+  Download,
   Maximize2,
   MonitorPlay,
   MousePointer2,
@@ -230,14 +231,25 @@ export default function AdminSession({
           <ArrowLeft className="h-4.5 w-4.5" />
           返回会话列表
         </Link>
-        <Link
-          href={`/join/${code}`}
-          target="_blank"
-          className="inline-flex h-10 items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 text-sm font-bold text-slate-700 shadow-sm transition hover:bg-slate-50"
-        >
-          来访者页面
-          <ArrowUpRight className="h-4 w-4" />
-        </Link>
+        <div className="flex items-center gap-2">
+          <a
+            href="/downloads/RemoteAgent.exe"
+            download
+            className="inline-flex h-10 items-center gap-1.5 rounded-xl border border-brand-200 bg-brand-50 px-3.5 text-sm font-bold text-brand-700 transition hover:bg-brand-100"
+            title="下载客户机原生 Agent（Windows x64）"
+          >
+            <Download className="h-4 w-4" />
+            下载 Agent
+          </a>
+          <Link
+            href={`/join/${code}`}
+            target="_blank"
+            className="inline-flex h-10 items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3.5 text-sm font-bold text-slate-700 shadow-sm transition hover:bg-slate-50"
+          >
+            来访者页面
+            <ArrowUpRight className="h-4 w-4" />
+          </Link>
+        </div>
       </div>
 
       <Card className="animate-fade-up p-5 sm:p-6">
@@ -426,6 +438,7 @@ export default function AdminSession({
           )}
 
           <RemoteControlPanel
+            sessionCode={code}
             deviceId={session.device?.id ?? session.deviceId ?? null}
             deviceName={session.device?.name}
             disabled={ended}
